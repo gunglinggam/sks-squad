@@ -134,3 +134,22 @@ ALTER TABLE redemptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE collectors ENABLE ROW LEVEL SECURITY;
 ALTER TABLE collector_orders ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent_runs ENABLE ROW LEVEL SECURITY;
+
+-- Beri izin penuh ke service_role agar API route server bisa membaca/menulis seluruh tabel & view.
+GRANT USAGE ON SCHEMA public TO service_role;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.profiles,
+  public.plastic_rates,
+  public.deposits,
+  public.point_ledger,
+  public.bumdes_products,
+  public.redemptions,
+  public.collectors,
+  public.collector_orders,
+  public.agent_runs
+TO service_role;
+
+GRANT SELECT ON public.user_point_balances TO service_role;
+
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO service_role;
