@@ -2,7 +2,6 @@ import {
   GoogleGenAI,
   type Content,
   type FunctionDeclaration,
-  type Part,
 } from '@google/genai';
 import { createAdminSupabase } from '@/lib/supabase/server';
 import { formatErrorMessage } from '@/lib/errors';
@@ -14,7 +13,6 @@ import {
   depositVisionToolDeclarations,
   executeAgentTool,
   normalizePlasticType,
-  warehouseToolDeclarations,
 } from './tools';
 
 export interface AgentStepLog {
@@ -78,10 +76,83 @@ interface VisualInspectionResult {
   visual_reason: string;
 }
 
-const MAX_WAREHOUSE_TURNS = 8;
+interface WarehouseSummaryResult {
+  totals_kg_by_type: Record<string, number>;
+  breakdown: Array<{
+    plastic_type: string;
+    approved_kg: number;
+    dispatched_kg: number;
+    draft_reserved_kg: number;
+    available_to_sell_kg: number;
+    unplanned_kg: number;
+  }>;
+}
+
+interface CollectorComparisonItem {
+  collector_id: string;
+  collector_name: string;
+  eligible: boolean;
+  min_pickup_kg: number;
+  price_per_kg: number;
+  gross_value: number;
+  shipping_cost: number;
+  net_value: number;
+  net_per_kg: number;
+}
+
+interface WarehouseDecisionItem {
+  plastic_type: string;
+  action: 'DRAFT_PO' | 'HOLD';
+  collector_id?: string | null;
+  reason: string;
+}
+
+const warehousePlanToolDeclarations = [
+  {
+    name: 'submit_warehouse_plan',
+    description:
+      'Mengirim keputusan final penjualan/penahanan setiap jenis plastik beserta ringkasan analisis untuk disetujui pengurus BUMDes.',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        decisions: {
+          type: 'ARRAY',
+          description: 'Daftar keputusan per jenis plastik yang memiliki unplanned_kg > 0.',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              plastic_type: {
+                type: 'STRING',
+                description: 'HDPE, PET, atau LDPE.',
+              },
+              action: {
+                type: 'STRING',
+                description: 'DRAFT_PO atau HOLD.',
+              },
+              collector_id: {
+                type: 'STRING',
+                description: 'UUID pengepul terpilih jika action = DRAFT_PO.',
+              },
+              reason: {
+                type: 'STRING',
+                description: 'Alasan singkat dalam Bahasa Indonesia.',
+              },
+            },
+            required: ['plastic_type', 'action', 'reason'],
+          },
+        },
+        summary_markdown: {
+          type: 'STRING',
+          description: 'Ringkasan terstruktur hasil audit stok dan margin pengepul (Markdown Bahasa Indonesia).',
+        },
+      },
+      required: ['decisions', 'summary_markdown'],
+    },
+  },
+];
 
 const DEFAULT_WAREHOUSE_PROMPT =
-  'Audit seluruh stok plastik siap jual di gudang BUMDes, bandingkan margin bersih semua pengepul (setelah ongkos kirim dan syarat minimum angkut), lalu buatkan draf PO paling menguntungkan hanya untuk jenis plastik yang memenuhi minimum angkut dan menghasilkan margin bersih positif.';
+  'Audit seluruh stok plastik siap jual di gudang BUMDes, bandingkan margin bersih semua pengepul (setelah ongkos kirim dan syarat minimum angkut), lalu buatkan draf PO paling menguntungkan hanya untuk jenis plastik yang memenuhi minimum angkut dan menghasilkan margin bersih positif. Beri peringatan jika ada margin sangat tipis.';
 
 function getGeminiClient() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -93,6 +164,63 @@ function getGeminiClient() {
     ai: new GoogleGenAI({ apiKey, apiVersion: 'v1beta' }),
     model,
   };
+}
+
+function isTransientGeminiError(err: unknown): boolean {
+  const msg = formatErrorMessage(err).toUpperCase();
+  return (
+    msg.includes('503') ||
+    msg.includes('429') ||
+    msg.includes('504') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('HIGH DEMAND') ||
+    msg.includes('OVERLOADED') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('ECONNABORTED') ||
+    msg.includes('FETCH FAILED')
+  );
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function generateWithRetry(
+  ai: GoogleGenAI,
+  primaryModel: string,
+  request: Omit<
+    Parameters<GoogleGenAI['models']['generateContent']>[0],
+    'model'
+  >
+) {
+  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim();
+  const useFallback = Boolean(fallbackModel && fallbackModel !== primaryModel);
+
+  const plan = useFallback
+    ? [
+        { model: primaryModel, delayBeforeMs: 0 },
+        { model: fallbackModel!, delayBeforeMs: 700 },
+      ]
+    : [
+        { model: primaryModel, delayBeforeMs: 0 },
+        { model: primaryModel, delayBeforeMs: 1800 },
+      ];
+
+  let lastError: unknown;
+
+  for (const step of plan) {
+    if (step.delayBeforeMs > 0) await sleep(step.delayBeforeMs);
+    try {
+      return await ai.models.generateContent({ ...request, model: step.model });
+    } catch (err) {
+      lastError = err;
+      if (!isTransientGeminiError(err)) throw err;
+    }
+  }
+
+  throw lastError;
 }
 
 function formatRupiah(n: number): string {
@@ -138,15 +266,18 @@ export async function appendAgentStep(
 export async function finishAgentRun(
   runId: string,
   finalStatus: 'WAITING_APPROVAL' | 'COMPLETED' | 'FAILED',
-  relatedRefId?: string
+  relatedRefId?: string,
+  stepsToSave?: AgentStepLog[]
 ) {
   const supabase = createAdminSupabase();
+  const payload: Record<string, unknown> = {
+    final_status: finalStatus,
+    related_ref_id: relatedRefId ?? null,
+  };
+  if (stepsToSave) payload.steps = stepsToSave;
   const { error } = await supabase
     .from('agent_runs')
-    .update({
-      final_status: finalStatus,
-      related_ref_id: relatedRefId ?? null,
-    })
+    .update(payload)
     .eq('id', runId);
   if (error) throw new Error(formatErrorMessage(error));
 }
@@ -200,11 +331,10 @@ export async function runDepositAgent(
   ].join('\n');
 
   const runId = await startAgentRun('DEPOSIT', userPrompt, input.userId);
-  let steps: AgentStepLog[] = [];
+  const steps: AgentStepLog[] = [];
   let depositId: string | undefined;
 
   try {
-    // Fase 1: Jalankan 1 panggilan multimodal Gemini sekaligus paralelkan lookup DB statis & cek anomali
     const visionDeclarations =
       depositVisionToolDeclarations as unknown as FunctionDeclaration[];
 
@@ -225,8 +355,7 @@ export async function runDepositAgent(
         },
       ];
 
-      let res = await ai.models.generateContent({
-        model,
+      let res = await generateWithRetry(ai, model, {
         contents,
         config: {
           systemInstruction: DEPOSIT_VISION_SYSTEM_PROMPT,
@@ -243,10 +372,8 @@ export async function runDepositAgent(
         rawArgs = tryExtractJsonObject(res.text);
       }
 
-      // 1x percobaan ulang bila model hanya membalas teks bebas tanpa tool call
       if (!rawArgs) {
-        res = await ai.models.generateContent({
-          model,
+        res = await generateWithRetry(ai, model, {
           contents: [
             ...contents,
             {
@@ -323,44 +450,32 @@ export async function runDepositAgent(
     ]);
 
     const { inspection } = visionOut;
+    const nowIso = new Date().toISOString();
 
-    steps = await appendAgentStep(
-      runId,
+    steps.push(
       {
         tool_name: 'submit_visual_inspection',
         args: { user_note: input.userNote?.trim() || null },
         result: inspection,
         duration_ms: visionOut.durationMs,
-        ts: new Date().toISOString(),
+        ts: nowIso,
       },
-      steps
-    );
-
-    steps = await appendAgentStep(
-      runId,
       {
         tool_name: 'get_plastic_rates',
         args: {},
         result: ratesOut.result,
         duration_ms: ratesOut.durationMs,
-        ts: new Date().toISOString(),
+        ts: nowIso,
       },
-      steps
-    );
-
-    steps = await appendAgentStep(
-      runId,
       {
         tool_name: 'check_deposit_anomaly',
         args: anomalyOut.args,
         result: anomalyOut.result,
         duration_ms: anomalyOut.durationMs,
-        ts: new Date().toISOString(),
-      },
-      steps
+        ts: nowIso,
+      }
     );
 
-    // Fase 2: Perhitungan poin deterministik di server (selaras seed.sql: points_per_kg)
     const matchedRate =
       ratesOut.result.rates.find(
         (r) => normalizePlasticType(r.code) === inspection.detected_type
@@ -402,7 +517,6 @@ export async function runDepositAgent(
     const finalAnomalyFlag = anomalyReasons.length > 0;
     const finalAnomalyReason = finalAnomalyFlag ? anomalyReasons.join(' ') : null;
 
-    // Fase 3: Cocokkan katalog berdasarkan saldo proyeksi setelah disetujui
     const projectedTotalBalance = currentBalance + awardedPoints;
     const tMatch = Date.now();
     const matchArgs = { projected_points: projectedTotalBalance };
@@ -413,19 +527,19 @@ export async function runDepositAgent(
       affordable: Array<{ name: string; point_price: number }>;
       next_target: { name: string; point_price: number } | null;
     };
-    steps = await appendAgentStep(
-      runId,
-      {
-        tool_name: 'match_reward_catalog',
-        args: { ...matchArgs, current_balance: currentBalance, deposit_points: awardedPoints },
-        result: matchResult,
-        duration_ms: Date.now() - tMatch,
-        ts: new Date().toISOString(),
-      },
-      steps
-    );
 
-    // Fase 4: Simpan draf PENDING_REVIEW (HITL)
+    steps.push({
+      tool_name: 'match_reward_catalog',
+      args: {
+        ...matchArgs,
+        current_balance: currentBalance,
+        deposit_points: awardedPoints,
+      },
+      result: matchResult,
+      duration_ms: Date.now() - tMatch,
+      ts: new Date().toISOString(),
+    });
+
     const tCreate = Date.now();
     const createArgs = {
       user_id: input.userId,
@@ -446,19 +560,15 @@ export async function runDepositAgent(
     )) as { deposit_id: string; status: string; anomaly_flag: boolean };
     depositId = created.deposit_id;
 
-    steps = await appendAgentStep(
-      runId,
-      {
-        tool_name: 'create_pending_deposit',
-        args: createArgs,
-        result: created,
-        duration_ms: Date.now() - tCreate,
-        ts: new Date().toISOString(),
-      },
-      steps
-    );
+    steps.push({
+      tool_name: 'create_pending_deposit',
+      args: createArgs,
+      result: created,
+      duration_ms: Date.now() - tCreate,
+      ts: new Date().toISOString(),
+    });
 
-    await finishAgentRun(runId, 'WAITING_APPROVAL', depositId);
+    await finishAgentRun(runId, 'WAITING_APPROVAL', depositId, steps);
 
     const bestAffordable =
       matchResult.affordable.length > 0
@@ -489,7 +599,7 @@ export async function runDepositAgent(
       durationMs: Date.now() - startedAt,
     };
   } catch (err) {
-    await finishAgentRun(runId, 'FAILED', depositId).catch(() => {});
+    await finishAgentRun(runId, 'FAILED', depositId, steps).catch(() => {});
     throw err;
   }
 }
@@ -502,100 +612,216 @@ export async function runWarehouseAgent(
   const userPrompt = input.userPrompt?.trim() || DEFAULT_WAREHOUSE_PROMPT;
 
   const runId = await startAgentRun('WAREHOUSE', userPrompt, input.adminId);
-  let steps: AgentStepLog[] = [];
+  const steps: AgentStepLog[] = [];
   const draftedOrders: DraftedCollectorOrder[] = [];
-  const draftedTypesInRun = new Set<string>();
-  let finalSummary = '';
-
-  const contents: Content[] = [{ role: 'user', parts: [{ text: userPrompt }] }];
-  const declarations = warehouseToolDeclarations as unknown as FunctionDeclaration[];
 
   try {
-    for (let turn = 0; turn < MAX_WAREHOUSE_TURNS; turn++) {
-      const response = await ai.models.generateContent({
-        model,
-        contents,
+    // Fase 1: Ambil ringkasan gudang & bandingkan semua pengepul secara paralel
+    const tSum = Date.now();
+    const summary = (await executeAgentTool(
+      'get_warehouse_summary',
+      {}
+    )) as WarehouseSummaryResult;
+
+    steps.push({
+      tool_name: 'get_warehouse_summary',
+      args: {},
+      result: summary,
+      duration_ms: Date.now() - tSum,
+      ts: new Date().toISOString(),
+    });
+
+    const unplannedItems = summary.breakdown.filter((b) => b.unplanned_kg > 0);
+
+    if (unplannedItems.length === 0) {
+      const emptySummary =
+        'Audit gudang selesai. Saat ini **tidak ada stok plastik bebas (`unplanned_kg = 0`)** yang perlu dibuatkan draf PO baru — seluruh stok sudah masuk draf menunggu persetujuan atau telah dikirim.';
+      await finishAgentRun(runId, 'COMPLETED', undefined, steps);
+      return {
+        runId,
+        summary: emptySummary,
+        draftedOrders: [],
+        steps,
+        finalStatus: 'COMPLETED',
+        durationMs: Date.now() - startedAt,
+      };
+    }
+
+    const comparisonsOut = await Promise.all(
+      unplannedItems.map(async (item) => {
+        const t0 = Date.now();
+        const args = {
+          plastic_type: item.plastic_type,
+          total_weight_kg: item.unplanned_kg,
+        };
+        const result = (await executeAgentTool(
+          'compare_collector_prices',
+          args
+        )) as {
+          plastic_type: string;
+          total_weight_kg: number;
+          comparison: CollectorComparisonItem[];
+        };
+        return { args, result, durationMs: Date.now() - t0 };
+      })
+    );
+
+    for (const c of comparisonsOut) {
+      steps.push({
+        tool_name: 'compare_collector_prices',
+        args: c.args,
+        result: c.result,
+        duration_ms: c.durationMs,
+        ts: new Date().toISOString(),
+      });
+    }
+
+    // Fase 2: Satu panggilan Gemini untuk menentukan keputusan & menyusun analisis bisnis
+    const planDeclarations =
+      warehousePlanToolDeclarations as unknown as FunctionDeclaration[];
+
+    const promptText = [
+      `Instruksi pengurus BUMDes: ${userPrompt}`,
+      '',
+      'Data stok gudang saat ini (JSON):',
+      JSON.stringify(summary.breakdown),
+      '',
+      'Perbandingan harga seluruh pengepul per jenis plastik yang memiliki unplanned_kg > 0 (JSON):',
+      JSON.stringify(comparisonsOut.map((c) => c.result)),
+      '',
+      'Wajib panggil tool submit_warehouse_plan satu kali.',
+    ].join('\n');
+
+    const contents: Content[] = [{ role: 'user', parts: [{ text: promptText }] }];
+    const tPlan = Date.now();
+
+    let res = await generateWithRetry(ai, model, {
+      contents,
+      config: {
+        systemInstruction: WAREHOUSE_AGENT_SYSTEM_PROMPT,
+        tools: [{ functionDeclarations: planDeclarations }],
+        temperature: 0.1,
+      },
+    });
+
+    let rawArgs: Record<string, unknown> | null =
+      (res.functionCalls?.[0]?.args as Record<string, unknown> | undefined) ??
+      (res.text ? tryExtractJsonObject(res.text) : null);
+
+    if (!rawArgs) {
+      res = await generateWithRetry(ai, model, {
+        contents: [
+          ...contents,
+          {
+            role: 'user',
+            parts: [
+              {
+                text: 'Wajib panggil function submit_warehouse_plan sekarang dengan array decisions dan summary_markdown.',
+              },
+            ],
+          },
+        ],
         config: {
           systemInstruction: WAREHOUSE_AGENT_SYSTEM_PROMPT,
-          tools: [{ functionDeclarations: declarations }],
-          temperature: 0.1,
+          tools: [{ functionDeclarations: planDeclarations }],
+          temperature: 0,
         },
       });
+      rawArgs =
+        (res.functionCalls?.[0]?.args as Record<string, unknown> | undefined) ??
+        (res.text ? tryExtractJsonObject(res.text) : null);
+    }
 
-      const modelContent = response.candidates?.[0]?.content;
-      if (modelContent) contents.push(modelContent);
+    if (!rawArgs) {
+      throw new Error(
+        'Model AI tidak mengembalikan keputusan rencana gudang terstruktur.'
+      );
+    }
 
-      const functionCalls = response.functionCalls ?? [];
-      if (functionCalls.length === 0) {
-        finalSummary = response.text?.trim() ?? '';
-        break;
+    const rawDecisions = Array.isArray(rawArgs.decisions) ? rawArgs.decisions : [];
+    const decisions: WarehouseDecisionItem[] = rawDecisions
+      .filter((d): d is Record<string, unknown> => Boolean(d && typeof d === 'object'))
+      .map((d) => ({
+        plastic_type: normalizePlasticType(d.plastic_type),
+        action:
+          String(d.action ?? 'HOLD').trim().toUpperCase() === 'DRAFT_PO'
+            ? 'DRAFT_PO'
+            : 'HOLD',
+        collector_id: typeof d.collector_id === 'string' ? d.collector_id.trim() : null,
+        reason:
+          typeof d.reason === 'string' && d.reason.trim()
+            ? d.reason.trim()
+            : 'Keputusan dihitung berdasarkan margin bersih.',
+      }));
+
+    let finalSummary =
+      typeof rawArgs.summary_markdown === 'string'
+        ? rawArgs.summary_markdown.trim()
+        : '';
+
+    steps.push({
+      tool_name: 'submit_warehouse_plan',
+      args: { prompt: userPrompt },
+      result: { decisions, summary_length: finalSummary.length },
+      duration_ms: Date.now() - tPlan,
+      ts: new Date().toISOString(),
+    });
+
+    // Fase 3: Eksekusi draf PO secara paralel dengan guardrail server penuh
+    const unplannedMap = new Map(
+      unplannedItems.map((u) => [u.plastic_type, u.unplanned_kg])
+    );
+    const seenTypes = new Set<string>();
+    const poTasks = decisions.filter((d) => {
+      if (d.action !== 'DRAFT_PO' || !d.collector_id) return false;
+      if (!unplannedMap.has(d.plastic_type) || seenTypes.has(d.plastic_type)) {
+        return false;
       }
+      seenTypes.add(d.plastic_type);
+      return true;
+    });
 
-      const responseParts: Part[] = [];
-
-      for (const call of functionCalls) {
-        const toolName = call.name;
-        if (!toolName) continue;
-
-        const toolArgs = { ...((call.args ?? {}) as Record<string, unknown>) };
+    const poResults = await Promise.all(
+      poTasks.map(async (d) => {
         const t0 = Date.now();
-        let toolResult: Record<string, unknown>;
-
+        const args = {
+          collector_id: d.collector_id!,
+          plastic_type: d.plastic_type,
+          total_weight_kg: unplannedMap.get(d.plastic_type)!,
+        };
         try {
-          if (toolName === 'draft_collector_po') {
-            const normType = normalizePlasticType(toolArgs.plastic_type);
-            if (draftedTypesInRun.has(normType)) {
-              toolResult = {
-                error: `Draf PO untuk ${normType} sudah dibuat pada eksekusi ini.`,
-              };
-            } else {
-              toolResult = (await executeAgentTool(
-                toolName,
-                toolArgs
-              )) as Record<string, unknown>;
-              if (toolResult.order_id) {
-                draftedTypesInRun.add(normType);
-                draftedOrders.push(toolResult as unknown as DraftedCollectorOrder);
-              }
-            }
-          } else {
-            toolResult = (await executeAgentTool(
-              toolName,
-              toolArgs
-            )) as Record<string, unknown>;
-          }
-        } catch (toolError) {
-          toolResult = { error: formatErrorMessage(toolError) };
+          const result = (await executeAgentTool(
+            'draft_collector_po',
+            args
+          )) as Record<string, unknown>;
+          return { args, result, durationMs: Date.now() - t0 };
+        } catch (err) {
+          return {
+            args,
+            result: { error: formatErrorMessage(err) },
+            durationMs: Date.now() - t0,
+          };
         }
+      })
+    );
 
-        steps = await appendAgentStep(
-          runId,
-          {
-            tool_name: toolName,
-            args: toolArgs,
-            result: toolResult,
-            duration_ms: Date.now() - t0,
-            ts: new Date().toISOString(),
-          },
-          steps
-        );
-
-        responseParts.push({
-          functionResponse: {
-            ...(call.id ? { id: call.id } : {}),
-            name: toolName,
-            response: { result: toolResult },
-          },
-        });
+    for (const pr of poResults) {
+      steps.push({
+        tool_name: 'draft_collector_po',
+        args: pr.args,
+        result: pr.result,
+        duration_ms: pr.durationMs,
+        ts: new Date().toISOString(),
+      });
+      if (pr.result.order_id) {
+        draftedOrders.push(pr.result as unknown as DraftedCollectorOrder);
       }
-
-      contents.push({ role: 'user', parts: responseParts });
     }
 
     const finalStatus: 'WAITING_APPROVAL' | 'COMPLETED' =
       draftedOrders.length > 0 ? 'WAITING_APPROVAL' : 'COMPLETED';
 
-    await finishAgentRun(runId, finalStatus, draftedOrders[0]?.order_id);
+    await finishAgentRun(runId, finalStatus, draftedOrders[0]?.order_id, steps);
 
     if (!finalSummary) {
       finalSummary =
@@ -606,7 +832,7 @@ export async function runWarehouseAgent(
                   `- **${o.plastic_type}** ${o.total_weight_kg} kg → ${o.collector_name} (bersih ${formatRupiah(o.net_value)}, status: ${o.status})`
               )
               .join('\n')
-          : 'Audit selesai. Tidak ada jenis plastik yang memenuhi minimum angkut dengan margin bersih positif saat ini.';
+          : 'Audit selesai. Tidak ada draf PO baru yang dibuat saat ini.';
     }
 
     return {
@@ -618,9 +844,12 @@ export async function runWarehouseAgent(
       durationMs: Date.now() - startedAt,
     };
   } catch (err) {
-    await finishAgentRun(runId, 'FAILED', draftedOrders[0]?.order_id).catch(
-      () => {}
-    );
+    await finishAgentRun(
+      runId,
+      'FAILED',
+      draftedOrders[0]?.order_id,
+      steps
+    ).catch(() => {});
     throw err;
   }
 }
